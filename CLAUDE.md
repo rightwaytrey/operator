@@ -148,12 +148,19 @@ serves noVNC and an index page:
   no local zoom (it maps a pinch to ctrl+wheel *in the session*), so
   `viewer_zoom.js` does it on top: zooming is resizing and translating the
   element the RFB draws into, then setting `rfb.scaleViewport = true` so
-  noVNC refits its canvas and its own pointer maths stays right. During a
-  two-finger zoom/pan the RFB is put in `viewOnly` so what noVNC's gesture
-  handler makes of the same touches is dropped; one finger still clicks,
-  drags and long-presses, a two-finger tap still right-clicks, and at 1x a
-  two-finger drag still scrolls the session. Watch (view-only) also pans
-  with one finger, toggles zoom on double-tap, and zooms on ctrl+wheel.
+  noVNC refits its canvas and its own pointer maths stays right. Two
+  fingers are decided once per gesture, past 10px, by which is larger:
+  change in spacing (pinch: zoom, and pan with the midpoint) or midpoint
+  travel (drag: **scroll the session**, at any zoom). It must not change
+  its mind mid-gesture: fingers drift apart during a scroll, and treating
+  10px of drift as a pinch is what once made scrolling near impossible.
+  The scroll is sent as synthetic `wheel` events on noVNC's canvas, sized
+  so content keeps up with the fingers (`CLICK_PX`: Chrome moves 120px per
+  wheel click). noVNC's own `twodrag`/`pinch` gesture events (50px dead
+  zone, a click per 50px of finger; ctrl+wheel in the session) are stopped
+  in the capture phase. One finger still clicks, drags and long-presses,
+  and a two-finger tap still right-clicks. Watch (view-only) pans with one
+  or two fingers, toggles zoom on double-tap, and zooms on ctrl+wheel.
   `open.html` reaches noVNC's private `UI.rfb` by appending a module script
   *inside* the same-origin iframe that imports `./app/ui.js` (same module
   instance) and puts it on `window.UI`.

@@ -11,13 +11,22 @@
 // refits its canvas to the new size. noVNC keeps control of the canvas's CSS
 // size, so its own mouse-coordinate math stays right at any zoom.
 //
-// noVNC's gesture handler sees the same touches we do (ours run in the capture
-// phase, before it). For the duration of a two-finger zoom or pan the RFB is
-// switched to viewOnly, so whatever noVNC makes of those touches is dropped
-// before it is sent. One finger is untouched: tap, drag and long-press still
-// reach the session. A two-finger tap (noVNC's right click) and, at 1x, a
-// two-finger drag (noVNC's scroll) also still go through: we only take over
-// once the fingers pinch, or drag while zoomed in.
+// Two fingers are ours entirely. Once they move past SLOP the gesture is
+// decided, once, by which is larger: the change in their spacing (a pinch:
+// zoom, and pan with the midpoint) or the travel of their midpoint (a drag:
+// scroll the session). It never changes its mind mid-gesture -- fingers
+// drift apart during a long scroll, and that drift used to turn the scroll
+// into a zoom. Panning a zoomed picture is done with the pinch, since the
+// drag is the only way to scroll.
+//
+// Scrolling is sent as synthetic wheel events on noVNC's canvas, scaled so
+// the remote content keeps up with the fingers at any zoom. noVNC's own
+// two-finger gestures (a 50px dead zone, then one wheel click per 50px of
+// finger; pinch as ctrl+wheel in the session) are dropped: its gesture
+// handler reports them as gesturestart/move/end events on the canvas, and we
+// stop the 'twodrag' and 'pinch' ones in the capture phase. Its other
+// gestures are untouched: one finger taps, drags and long-presses, a
+// two-finger tap right-clicks.
 //
 // Options: `rfb` is a function returning the current RFB (the full client
 // makes a new one on every reconnect); `win` is the window `stage` lives in;
@@ -26,13 +35,14 @@
 export function pinchZoom({ stage, target, rfb, win = window, viewOnly = false }) {
   const doc = stage.ownerDocument;
   const SLOP = 10;                       // px of movement before a touch means anything
+  const CLICK_PX = 120;                  // remote px one wheel click scrolls (Chrome: measured)
+  const WHEEL = 100;                     // deltaY that noVNC always turns into one click
 
   let z = 1, tx = 0, ty = 0;             // zoom and the target's offset inside the stage
   let W = 0, H = 0, ox = 0, oy = 0;      // stage size and position in the viewport
   let fitW = 0, fitH = 0, zmax = 4;      // the fitted (1x) size of the picture
   let pinch = null;                      // two fingers down
   let finger = null;                     // one finger down (viewOnly pages only)
-  let taken = null;                      // { rfb, viewOnly } while the RFB is muted
   let lastTap = null;
   let raf = 0;
 
@@ -87,18 +97,27 @@ export function pinchZoom({ stage, target, rfb, win = window, viewOnly = false }
     win.requestAnimationFrame(() => { const r = rfb(); if (r) r.scaleViewport = true; });
   }
 
-  function take() {
-    const r = rfb();
-    if (r && !taken) { taken = { rfb: r, viewOnly: r.viewOnly }; r.viewOnly = true; }
+  // Scroll the session by (dx, dy) px of finger travel, as whole wheel
+  // clicks under the point where the gesture was decided; the remainder carries.
+  function scroll(dx, dy) {
+    const canvas = target.querySelector('canvas');
+    if (!canvas) return;
+    const perPx = canvas.width / (fitW * z) / CLICK_PX;   // clicks per px of finger
+    for (const axis of ['x', 'y']) {
+      pinch.acc[axis] -= (axis === 'x' ? dx : dy) * perPx;   // content follows the fingers
+      let n = Math.round(pinch.acc[axis]);   // nearest click: responds at half a click
+      pinch.acc[axis] -= n;
+      for (const d = Math.sign(n) * WHEEL; n; n -= Math.sign(n)) {
+        canvas.dispatchEvent(new win.WheelEvent('wheel', {
+          bubbles: true, cancelable: true, clientX: pinch.cx, clientY: pinch.cy,
+          deltaX: axis === 'x' ? d : 0, deltaY: axis === 'y' ? d : 0 }));
+      }
+    }
   }
 
-  function release() {
-    if (!taken) return;
-    const t = taken;
-    taken = null;
-    // noVNC handles this same touchend after us and may still flush a
-    // delayed pointer move (17 ms); give it a moment before unmuting.
-    win.setTimeout(() => { t.rfb.viewOnly = t.viewOnly; }, 50);
+  function onGesture(e) {
+    const type = e.detail && e.detail.type;
+    if (type === 'twodrag' || type === 'pinch') e.stopImmediatePropagation();
   }
 
   function point(t) { return { x: t.clientX - ox, y: t.clientY - oy }; }
@@ -118,7 +137,7 @@ export function pinchZoom({ stage, target, rfb, win = window, viewOnly = false }
     if (e.touches.length === 2) {
       if (!measure()) return;
       finger = null;
-      pinch = { ...pair(e), z0: z, tx0: tx, ty0: ty, taken: false };
+      pinch = { ...pair(e), z0: z, tx0: tx, ty0: ty, mode: null };
       e.preventDefault();
     } else if (e.touches.length === 1 && viewOnly) {
       if (!measure()) return;
@@ -131,12 +150,22 @@ export function pinchZoom({ stage, target, rfb, win = window, viewOnly = false }
   function onMove(e) {
     if (pinch && e.touches.length >= 2) {
       const g = pair(e);
-      if (!pinch.taken) {
-        const pinched = Math.abs(g.d - pinch.d) >= SLOP;
-        const dragged = Math.hypot(g.x - pinch.x, g.y - pinch.y) >= SLOP;
-        if (!pinched && !(dragged && z > 1)) { e.preventDefault(); return; }
-        take();
-        pinch = { ...g, z0: z, tx0: tx, ty0: ty, taken: true };   // no jump: start from here
+      if (!pinch.mode) {
+        const spread = Math.abs(g.d - pinch.d);
+        const travel = Math.hypot(g.x - pinch.x, g.y - pinch.y);
+        if (spread < SLOP && travel < SLOP) { e.preventDefault(); return; }
+        // A page that sends no input has nothing to scroll: its drag pans.
+        const mode = viewOnly || spread > travel ? 'zoom' : 'scroll';
+        // One axis per scroll, so a vertical drag does not also nudge sideways.
+        const axis = Math.abs(g.x - pinch.x) > Math.abs(g.y - pinch.y) ? 'x' : 'y';
+        pinch = { ...g, z0: z, tx0: tx, ty0: ty, mode, axis,   // no jump: start from here
+                  cx: g.x + ox, cy: g.y + oy, lx: pinch.x, ly: pinch.y, acc: { x: 0, y: 0 } };
+      }
+      if (pinch.mode === 'scroll') {
+        scroll(pinch.axis === 'x' ? g.x - pinch.lx : 0, pinch.axis === 'y' ? g.y - pinch.ly : 0);
+        pinch.lx = g.x; pinch.ly = g.y;
+        e.preventDefault();
+        return;
       }
       z = Math.min(Math.max(pinch.z0 * g.d / pinch.d, 1), zmax);
       tx = g.x - (pinch.x - pinch.tx0) / pinch.z0 * z;
@@ -167,7 +196,6 @@ export function pinchZoom({ stage, target, rfb, win = window, viewOnly = false }
       const tap = finger && !finger.moved && e.changedTouches.length === 1
         ? point(e.changedTouches[0]) : null;
       finger = null;
-      release();
       if (tap) doubleTap(tap, e.timeStamp);
     }
   }
@@ -200,6 +228,7 @@ export function pinchZoom({ stage, target, rfb, win = window, viewOnly = false }
   doc.addEventListener('touchmove', onMove, opts);
   doc.addEventListener('touchend', onEnd, opts);
   doc.addEventListener('touchcancel', onEnd, opts);
+  for (const t of ['gesturestart', 'gesturemove', 'gestureend']) doc.addEventListener(t, onGesture, true);
   if (viewOnly) doc.addEventListener('wheel', onWheel, opts);
   win.addEventListener('resize', reset);   // rotate, keyboard: back to fit
 
