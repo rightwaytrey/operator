@@ -158,8 +158,15 @@ serves noVNC and an index page:
   so content keeps up with the fingers (`CLICK_PX`: Chrome moves 120px per
   wheel click). noVNC's own `twodrag`/`pinch` gesture events (50px dead
   zone, a click per 50px of finger; ctrl+wheel in the session) are stopped
-  in the capture phase. One finger still clicks, drags and long-presses,
-  and a two-finger tap still right-clicks. Watch (view-only) pans with one
+  in the capture phase. A drag still moving at lift-off coasts to a stop
+  (velocity over its last 150 ms, decaying with a 325 ms time constant);
+  any new touch stops it. One finger still clicks, drags and long-presses,
+  and a two-finger tap still right-clicks. **Taps land where they are
+  made:** noVNC sends a tap within 50px and 1s of the previous one to the
+  *previous* spot (its double-click helper), and on a phone 50px is ~160
+  desktop px, so tapping near the last click hit the old target. The same
+  capture listener clears `rfb._gestureLastTapTime` unless the tap is a
+  real double-tap (20px, 500 ms). Watch (view-only) pans with one
   or two fingers, toggles zoom on double-tap, and zooms on ctrl+wheel.
   `open.html` reaches noVNC's private `UI.rfb` by appending a module script
   *inside* the same-origin iframe that imports `./app/ui.js` (same module
